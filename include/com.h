@@ -62,6 +62,14 @@ typedef struct BodeSweepPointPacket
     float    phaseDiffNs;         // measured phase difference (ns)
     float    phaseDegrees;        // measured phase difference (deg)
     float    currentMagnitude_mA; // measured peak current amplitude (mA)
+    float    adaptiveBracketHz;
+    uint8_t  adaptiveStatus; // 0=uniform, 1=searching, 2=resolved, 3=budget, 4=invalid, 5=noise, 6=reference changed, 7=frequency boundary
+    uint16_t refinementStage;
+    uint8_t pointRole; // 1=scan, 2=fixed reference before stage, 3=fixed reference after stage
+    float referenceCurrentChangePct;
+    float referencePhaseChangeDeg;
+    float variationCurrent_mA;
+    float adaptiveCandidateHz;
 } __attribute__((packed)) BodeSweepPointPacket;
 
 typedef struct AdcSnapshotHeader

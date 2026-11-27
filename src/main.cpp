@@ -9,6 +9,7 @@
 #include "dds_ad9833.h"
 #include "dma_dithering_sqw.h"
 #include "sonication_controller.h"
+#include "adaptive_refinement.h"
 #include <HardwareSerial.h>
 extern "C" void SystemClock_Config(void)
 {
@@ -243,7 +244,7 @@ void commandProccessor()
       case OPCODE_GET_VERSION:
       {
         // Null-terminated version string — the DAQ parser reads until '\0'.
-        const char *version = "DPLL v2.0.1";
+        const char *version = "DPLL v2.0.6";
         com::sendPacket(OPCODE_GET_VERSION, 0, (const uint8_t *)version, strlen(version) + 1);
         break;
       }
@@ -620,7 +621,12 @@ void commandProccessor()
           memcpy(&pulseOnMs, pl + 12, 4);
           memcpy(&restGapMs, pl + 16, 4);
           extern void startBodeSweep(float startFreq, float stopFreq, float stepFreq, uint32_t pulseOnMs, uint32_t restGapMs);
-          startBodeSweep(startF, stopF, stepF, pulseOnMs, restGapMs);
+          extern void startAdaptiveSweep(float low, float high, float resolution, uint32_t pulse, uint32_t gap, uint8_t mode, uint16_t budget, uint8_t stagePoints);
+          if (plen == 24) {
+            uint16_t budget; memcpy(&budget, pl + 21, 2);
+            startAdaptiveSweep(startF, stopF, stepF, pulseOnMs, restGapMs, pl[20], budget, pl[23]);
+          }
+          else if (plen == 20) startBodeSweep(startF, stopF, stepF, pulseOnMs, restGapMs);
         }
         break;
       case OPCODE_STOP_BODE_SWEEP:
@@ -693,6 +699,12 @@ void commandProccessor()
           if (plen >= 24) memcpy(&pOff, pl + 20, 4);
           if (plen >= 25) compEn = (pl[24] != 0);
           goertzel_capture::setBurdenModel(rB, cB, lS, ctN, atten, pOff, compEn);
+          if (plen >= 34) {
+            float refR, refC;
+            memcpy(&refR, pl + 25, 4);
+            memcpy(&refC, pl + 29, 4);
+            goertzel_capture::setReferenceModel(refR, refC, pl[33] != 0);
+          }
           goertzel_capture::BurdenModel bm = goertzel_capture::getBurdenModel();
           DebugPort.printf("[GOERTZEL] Burden updated: R=%.2f Ohm, C=%.3f nF, L=%.3f mH, CT=1:%.1f, Atten=%.4f, Offset=%.1f deg, Comp=%s\n",
                            bm.rBurdenOhms, bm.cBurdenFarads * 1e9f, bm.lSecHenries * 1e3f,
@@ -703,10 +715,13 @@ void commandProccessor()
       case OPCODE_GET_GOERTZEL_BURDEN:
       {
         goertzel_capture::BurdenModel bm = goertzel_capture::getBurdenModel();
-        uint8_t buf[25];
+        uint8_t buf[34];
         float vals[6] = { bm.rBurdenOhms, bm.cBurdenFarads, bm.lSecHenries, bm.ctTurnsRatio, bm.frontEndAtten, bm.phaseOffsetDeg };
         memcpy(buf, vals, 24);
         buf[24] = bm.burdenCompEnabled ? 1 : 0;
+        memcpy(buf + 25, &bm.refResistanceOhms, 4);
+        memcpy(buf + 29, &bm.refCapacitanceFarads, 4);
+        buf[33] = bm.refCompEnabled ? 1 : 0;
         com::sendPacket(OPCODE_GET_GOERTZEL_BURDEN, 0, buf, sizeof(buf));
         break;
       }
@@ -2216,6 +2231,9 @@ uint32_t       s_bodeRestGapMs   = 150U;
 uint16_t       s_bodeStepIndex   = 0U;
 uint16_t       s_bodeTotalSteps  = 0U;
 uint32_t       s_bodePhaseMs     = 0U;
+AdaptiveRefinement s_adaptiveSearch;
+bool s_adaptiveSweep = false;
+uint8_t s_adaptiveMode = 0;
 } // namespace
 
 bool isBodeSweepActive()
@@ -2225,6 +2243,7 @@ bool isBodeSweepActive()
 
 void startBodeSweep(float startFreq, float stopFreq, float stepFreq, uint32_t pulseOnMs, uint32_t restGapMs)
 {
+  if (isBodeSweepActive()) return;
   if (!dma_sqw::isSupportedFrequency(startFreq) || !dma_sqw::isSupportedFrequency(stopFreq) ||
       !isfinite(stepFreq) || stopFreq < startFreq || stepFreq < 0.5f)
   {
@@ -2242,6 +2261,7 @@ void startBodeSweep(float startFreq, float stopFreq, float stepFreq, uint32_t pu
   if (steps > 5000U) steps = 5000U;
 
   sonication::stop();
+  s_adaptiveSweep = false;
 
   s_bodeStartFreq   = startFreq;
   s_bodeStopFreq    = stopFreq;
@@ -2263,6 +2283,20 @@ void startBodeSweep(float startFreq, float stopFreq, float stepFreq, uint32_t pu
                    startFreq, stopFreq, stepFreq, (unsigned)steps, (unsigned)pulseOnMs, (unsigned)restGapMs);
 }
 
+void startAdaptiveSweep(float low, float high, float resolution, uint32_t pulse, uint32_t gap, uint8_t mode, uint16_t budget, uint8_t stagePoints)
+{
+  if (isBodeSweepActive() || s_phaseSource != PHASE_SOURCE_GOERTZEL || pulse < 15 || pulse > 10000 ||
+      gap < 10 || gap > 30000 ||
+      !s_adaptiveSearch.begin(low, high, resolution, mode, budget, stagePoints)) return;
+  startBodeSweep(low, high, fmaxf(0.5f, (high - low) / (budget - 1)), pulse, gap);
+  if (!isBodeSweepActive()) return;
+  s_adaptiveSweep = true;
+  s_adaptiveMode = mode;
+  s_bodeTotalSteps = budget;
+  s_bodeCurrentFreq = s_adaptiveSearch.nextFrequency();
+  dpll::manualSetFreq(s_bodeCurrentFreq);
+}
+
 void stopBodeSweep()
 {
   if (s_bodePhase == BODE_IDLE) return;
@@ -2271,6 +2305,10 @@ void stopBodeSweep()
 
   BodeSweepPointPacket pkt{};
   pkt.state          = 2U; // ABORTED
+  if (s_adaptiveSweep) {
+    pkt.adaptiveBracketHz = s_adaptiveSearch.bracketWidth(); pkt.adaptiveStatus = s_adaptiveSearch.status();
+    pkt.refinementStage = s_adaptiveSearch.stage(); pkt.pointRole = s_adaptiveSearch.role();
+  }
   pkt.valid          = 0U;
   pkt.stepIndex      = s_bodeStepIndex;
   pkt.totalSteps     = s_bodeTotalSteps;
@@ -2282,6 +2320,7 @@ void stopBodeSweep()
   com::sendPacket(OPCODE_BODE_SWEEP_POINT, 0, (const uint8_t *)&pkt, sizeof(pkt));
 
   s_bodePhase = BODE_IDLE;
+  s_adaptiveSweep = false;
 
   // Restore DPLL closed-loop control at configured center frequency
   dpll::setManualMode(false);
@@ -2384,7 +2423,16 @@ void processBodeSweep()
           s_haveFilteredPhase     = false;
         }
 
-        const bool isLastStep = (s_bodeStepIndex >= s_bodeTotalSteps);
+        bool isLastStep = (s_bodeStepIndex >= s_bodeTotalSteps);
+        const uint16_t measuredStage = s_adaptiveSweep ? s_adaptiveSearch.stage() : 0;
+        const uint8_t measuredRole = s_adaptiveSweep ? s_adaptiveSearch.role() : 0;
+        if (s_adaptiveSweep) {
+          const float value = s_adaptiveSearch.invalid() ? NAN :
+              (s_adaptiveMode == 1 ? phaseDeg : gM.currentAmpA);
+          const bool more = s_adaptiveSearch.observe(value, isValid != 0 && gM.valid, phaseDeg);
+          if (s_adaptiveSearch.invalid()) { stopBodeSweep(); break; }
+          isLastStep = !more;
+        }
 
         BodeSweepPointPacket pkt{};
         pkt.state          = isLastStep ? 0U : 1U; // 0=COMPLETED, 1=RUNNING
@@ -2397,6 +2445,15 @@ void processBodeSweep()
         pkt.phaseDiffNs         = phaseNs;
         pkt.phaseDegrees        = phaseDeg;
         pkt.currentMagnitude_mA = gM.currentAmpA * 1000.0f; // Transducer peak current magnitude (mA)
+        if (s_adaptiveSweep) {
+          pkt.adaptiveBracketHz = s_adaptiveSearch.bracketWidth();
+          pkt.adaptiveStatus = isLastStep ? s_adaptiveSearch.status() : 1;
+          pkt.refinementStage = measuredStage; pkt.pointRole = measuredRole;
+          pkt.referenceCurrentChangePct = s_adaptiveSearch.referenceCurrentChangePct();
+          pkt.referencePhaseChangeDeg = s_adaptiveSearch.referencePhaseChangeDeg();
+          pkt.variationCurrent_mA = s_adaptiveSearch.variationAmp() * 1000;
+          pkt.adaptiveCandidateHz = s_adaptiveSearch.candidateFrequency();
+        }
         com::sendPacket(OPCODE_BODE_SWEEP_POINT, 0, (const uint8_t *)&pkt, sizeof(pkt));
 
         DebugPort.printf("[BODE %u/%u] Target=%.1f Hz | Meas=%.2f Hz | Phase=%.2f deg (%.1f ns) | I=%.1f mA | N=%u %s\n",
@@ -2423,7 +2480,8 @@ void processBodeSweep()
       if (elapsedMs >= s_bodeRestGapMs) {
         s_bodeStepIndex++;
         float nextFreq = s_bodeStartFreq + (float)(s_bodeStepIndex - 1U) * s_bodeStepFreq;
-        if (nextFreq > s_bodeStopFreq || s_bodeStepIndex == s_bodeTotalSteps) {
+        if (s_adaptiveSweep) nextFreq = s_adaptiveSearch.nextFrequency();
+        else if (nextFreq > s_bodeStopFreq || s_bodeStepIndex == s_bodeTotalSteps) {
           nextFreq = s_bodeStopFreq;
         }
         s_bodeCurrentFreq = nextFreq;

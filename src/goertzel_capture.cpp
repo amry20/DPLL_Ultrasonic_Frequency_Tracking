@@ -6,6 +6,7 @@
 
 #include "goertzel_capture.h"
 #include "dma_buffer_pool.h"
+#include "reference_phase.h"
 #include <Arduino.h>
 #include <stm32f4xx_hal.h>
 #include <cmath>
@@ -52,6 +53,9 @@ static float s_ctTurns = 100.0f;
 static float s_frontEndAtten = 0.333333f; // 10k / (20k + 10k) for 20k series resistor
 static float s_phaseOffsetDeg = 180.0f;   // 180 deg for inverted CT polarity relative to PA7
 static bool  s_burdenCompEnabled = false; // Optional reactive burden compensation (disabled by default)
+static float s_refResistance = 1000.0f;
+static float s_refCapacitance = 1.0e-9f;
+static bool s_refCompEnabled = false; // Enable after confirming the physical REF filter.
 
 static GoertzelMetrics s_latestMetrics{};
 
@@ -319,7 +323,9 @@ bool poll(float f_drive)
     const float cur_pk_v = (cur_mag * invWsum) * (3.3f / 4095.0f);
     const float ref_pk_v = (ref_mag * invWsum) * (3.3f / 4095.0f);
 
-    // Phase angles relative to block start
+    // Fundamental phases from the same Goertzel bin and sample block. The
+    // common block/time rotation cancels in ref_phi - cur_phi. This compares
+    // fundamentals, not a reference edge to a current waveform maximum.
     const float cur_phi = atan2f(cur_im, cur_re);
     const float ref_phi = atan2f(ref_im, ref_re);
 
@@ -340,8 +346,14 @@ bool poll(float f_drive)
         phiBurdenRad = atanf(s_rBurden * bNet);
     }
 
-    // Corrected true phase at transducer terminal + configurable polarity/offset
-    float trueDphi = dphi - phiBurdenRad + (s_phaseOffsetDeg * (PI_F / 180.0f));
+    // Current phase lag relative to the ADC reference fundamental, with CT
+    // burden and polarity/offset corrections. This is not a measurement of
+    // transducer-terminal voltage/current phase. The power-stage/LC phase is
+    // not removed here. A first-order REF low-pass
+    // delays ref_phi by atan(omega*R*C), so restore the pre-filter reference by
+    // ADDING that angle to ref-minus-current phase. This does not correct LC.
+    const float phiRefRad = referencePhaseCorrectionRad(f_drive, s_refResistance, s_refCapacitance, s_refCompEnabled);
+    float trueDphi = dphi + phiRefRad - phiBurdenRad + (s_phaseOffsetDeg * (PI_F / 180.0f));
     while (trueDphi >  PI_F) trueDphi -= TWO_PI_F;
     while (trueDphi < -PI_F) trueDphi += TWO_PI_F;
 
@@ -407,7 +419,18 @@ void setBurdenModel(float rBurdenOhms, float cBurdenFarads, float lSecHenries, f
 
 BurdenModel getBurdenModel()
 {
-    return BurdenModel{ s_rBurden, s_cBurden, s_lSec, s_ctTurns, s_frontEndAtten, s_phaseOffsetDeg, s_burdenCompEnabled };
+    return BurdenModel{ s_rBurden, s_cBurden, s_lSec, s_ctTurns, s_frontEndAtten, s_phaseOffsetDeg, s_burdenCompEnabled,
+        s_refResistance, s_refCapacitance, s_refCompEnabled };
+}
+
+void setReferenceModel(float resistanceOhms, float capacitanceFarads, bool enabled)
+{
+    if (!std::isfinite(resistanceOhms) || resistanceOhms <= 0.0f || resistanceOhms > 1e6f ||
+        !std::isfinite(capacitanceFarads) || capacitanceFarads < 0.0f || capacitanceFarads > 1e-3f) return;
+    s_refResistance = resistanceOhms;
+    s_refCapacitance = capacitanceFarads;
+    s_refCompEnabled = enabled;
+    s_haveMetrics = false; // Do not report a block using the previous calibration.
 }
 
 void resetBurdenModel()
@@ -419,6 +442,7 @@ void resetBurdenModel()
     s_frontEndAtten     = 0.333333f;
     s_phaseOffsetDeg    = 180.0f;
     s_burdenCompEnabled = false;
+    setReferenceModel(1000.0f, 1e-9f, false);
 }
 
 bool isRunning()

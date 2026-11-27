@@ -12,7 +12,7 @@
 namespace eeprom_config
 {
     static constexpr uint32_t CONFIG_MAGIC = 0x44504C31; // "DPL1" in ASCII
-    static constexpr uint16_t CONFIG_VERSION = 6;
+    static constexpr uint16_t CONFIG_VERSION = 7;
     static constexpr uint16_t EEPROM_CONFIG_ADDR = 0x0000;
 
     struct PackedConfig
@@ -50,6 +50,9 @@ namespace eeprom_config
         float    phaseOffsetDeg;       // Fixed phase offset in degrees (-360..360)
         // Version 6: Optional reactive CT burden compensation toggle
         uint8_t  burdenCompEnabled;    // 0=Disabled (default), 1=Enabled
+        float refResistanceOhms;
+        float refCapacitanceFarads;
+        uint8_t refCompEnabled;
         uint32_t crc32;
     } __attribute__((packed));
 

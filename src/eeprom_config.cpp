@@ -73,6 +73,9 @@ namespace eeprom_config
         cfg.frontEndAtten        = bm.frontEndAtten;
         cfg.phaseOffsetDeg       = bm.phaseOffsetDeg;
         cfg.burdenCompEnabled    = bm.burdenCompEnabled ? 1 : 0;
+        cfg.refResistanceOhms = bm.refResistanceOhms;
+        cfg.refCapacitanceFarads = bm.refCapacitanceFarads;
+        cfg.refCompEnabled = bm.refCompEnabled ? 1 : 0;
 
         // Calculate CRC32 over all fields except the crc32 field itself
         size_t crcLen = offsetof(PackedConfig, crc32);
@@ -112,12 +115,15 @@ namespace eeprom_config
         }
 
         // Legacy v1..v4 configs had crc32 right after ddsMaxSlew (offsetof rBurdenOhms)
-        size_t crcLen = (cfg.version >= 5) ? offsetof(PackedConfig, crc32)
+        size_t crcLen = (cfg.version >= 7) ? offsetof(PackedConfig, crc32)
+                      : (cfg.version == 6) ? offsetof(PackedConfig, refResistanceOhms)
+                      : (cfg.version == 5) ? offsetof(PackedConfig, burdenCompEnabled)
                       : (cfg.version >= 2) ? offsetof(PackedConfig, rBurdenOhms)
                                            : 56;
         uint32_t expectedCrc = calcCrc32(reinterpret_cast<const uint8_t *>(&cfg), crcLen);
-        uint32_t storedCrc = (cfg.version >= 5) ? cfg.crc32
-                           : *reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(&cfg) + crcLen);
+        if (cfg.length != crcLen + sizeof(uint32_t)) return false;
+        uint32_t storedCrc;
+        memcpy(&storedCrc, reinterpret_cast<const uint8_t *>(&cfg) + crcLen, sizeof(storedCrc));
         if (storedCrc != expectedCrc)
         {
             return false;
@@ -215,6 +221,9 @@ namespace eeprom_config
         dds::setFrequency((double)dpll::getDdsCenterFreq());
 
         // Apply Goertzel CT burden model if version >= 5
+        goertzel_capture::setReferenceModel(1000.0f, 1e-9f, false);
+        if (cfg.version >= 7) goertzel_capture::setReferenceModel(
+            cfg.refResistanceOhms, cfg.refCapacitanceFarads, cfg.refCompEnabled != 0);
         if (cfg.version >= 5)
         {
             const bool compEn = (cfg.version >= 6) ? (cfg.burdenCompEnabled != 0) : false;

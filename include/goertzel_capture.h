@@ -28,7 +28,7 @@ struct GoertzelMetrics {
     float currentPhaseRad;   // Current fundamental phase relative to block (radians)
     float refAmpV;           // Peak AC fundamental voltage at PA7 (Volts)
     float refPhaseRad;       // Reference fundamental phase relative to block (radians)
-    float phaseDiffRad;      // cur.phase - ref.phase, wrapped to [-pi, +pi]
+    float phaseDiffRad;      // ref.phase - cur.phase - burden phase + offset; wrapped to [-pi, +pi]
     float phaseDiffDeg;      // Phase difference (degrees)
     float phaseDiffNs;       // Phase difference in time (nanoseconds)
     float driveFreqHz;       // Frequency at which Goertzel was computed
@@ -37,7 +37,7 @@ struct GoertzelMetrics {
     uint32_t droppedBlocks; // Completed blocks replaced before the main loop acquired them
     bool  refValid;          // True if refAmpV > threshold (~0.2 V)
     bool  currentValid;      // True if currentAmpV > threshold and not clipped
-    bool  clipped;           // True if either channel saturated ADC rails
+    bool  clipped;           // True if current channel saturated ADC rails (square REF rails are expected)
     bool  valid;             // True if both channels are valid
 };
 
@@ -68,6 +68,9 @@ struct BurdenModel {
     float frontEndAtten;
     float phaseOffsetDeg;
     bool  burdenCompEnabled;
+    float refResistanceOhms;
+    float refCapacitanceFarads;
+    bool refCompEnabled;
 };
 
 /**
@@ -86,6 +89,7 @@ void setBurdenModel(float rBurdenOhms, float cBurdenFarads, float lSecHenries, f
  * @brief Get the active CT burden model parameters.
  */
 BurdenModel getBurdenModel();
+void setReferenceModel(float resistanceOhms, float capacitanceFarads, bool enabled);
 
 /**
  * @brief Restore factory default CT burden model parameters.
