@@ -1,0 +1,2 @@
+[plugins."bounded-read@local-repo"]
+enabled = true
