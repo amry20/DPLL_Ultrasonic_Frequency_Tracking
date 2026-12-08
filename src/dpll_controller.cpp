@@ -126,8 +126,8 @@ GeneratorSource getGeneratorSource()
 
 void setGeneratorSource(GeneratorSource src)
 {
-  // Fallback AD9833 DDS to PWM Dithering (PA5 is repurposed for Sonication Gate)
-  if (src == GENERATOR_SOURCE_DDS) {
+  // PA8 PWM is the only wired reference generator.
+  if (src != GENERATOR_SOURCE_PWM_DITHER) {
     src = GENERATOR_SOURCE_PWM_DITHER;
   }
 
@@ -540,14 +540,8 @@ void shutdown()
 
 void manualSet(float voltage)
 {
-  s_manualMode = true;
-  s_enabled = false;
-  s_integral = 0.0f;
-  s_generatorSource = GENERATOR_SOURCE_DAC;
-  if (voltage < s_minVoltage) { voltage = s_minVoltage; }
-  if (voltage > s_maxVoltage) { voltage = s_maxVoltage; }
-  s_outputVoltage = voltage;
-  dac::setVoltage(s_outputVoltage);
+  // No DAC-controlled generator is wired. Preserve the active PA8 output.
+  (void)voltage;
 }
 
 void manualSetFreq(float freqHz)
@@ -556,9 +550,7 @@ void manualSetFreq(float freqHz)
   s_manualMode = true;
   s_enabled = false;
   s_integral = 0.0f;
-  if (!isFrequencyGenerator()) {
-    s_generatorSource = GENERATOR_SOURCE_PWM_DITHER;
-  }
+  setGeneratorSource(GENERATOR_SOURCE_PWM_DITHER);
   s_outputFreq = freqHz;
   dac::setVoltage(1.65f); // Park DAC safely at 1.65 V neutral
   if (s_generatorSource == GENERATOR_SOURCE_PWM_DITHER) {

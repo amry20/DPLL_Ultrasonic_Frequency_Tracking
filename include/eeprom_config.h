@@ -12,7 +12,7 @@
 namespace eeprom_config
 {
     static constexpr uint32_t CONFIG_MAGIC = 0x44504C31; // "DPL1" in ASCII
-    static constexpr uint16_t CONFIG_VERSION = 7;
+    static constexpr uint16_t CONFIG_VERSION = 8;
     static constexpr uint16_t EEPROM_CONFIG_ADDR = 0x0000;
 
     struct PackedConfig

@@ -185,7 +185,6 @@ TimerModes_t toTimerMode(EdgePolarity edge)
 {
   switch (edge) {
     case CAPTURE_FALLING: return TIMER_INPUT_CAPTURE_FALLING;
-    case CAPTURE_BOTH:    return TIMER_INPUT_CAPTURE_BOTHEDGE;
     case CAPTURE_RISING:
     default:              return TIMER_INPUT_CAPTURE_RISING;
   }
@@ -281,8 +280,8 @@ void begin(uint32_t refPin, uint32_t zcdPin, EdgePolarity refEdge, EdgePolarity 
 {
   s_refPin       = refPin;
   s_zcdPin       = zcdPin;
-  s_refEdge      = refEdge;
-  s_zcdEdge      = zcdEdge;
+  s_refEdge      = refEdge == CAPTURE_FALLING ? CAPTURE_FALLING : CAPTURE_RISING;
+  s_zcdEdge      = zcdEdge == CAPTURE_FALLING ? CAPTURE_FALLING : CAPTURE_RISING;
   s_zcdTimeoutMs = zcdTimeoutMs;
 
   // Pin check: TIM2_CH1 is PA0, TIM2_CH2 is PA1
@@ -372,6 +371,7 @@ void setRefTimeout(uint32_t timeoutMs)
 
 void setRefEdge(EdgePolarity edge)
 {
+  if (edge != CAPTURE_RISING && edge != CAPTURE_FALLING) return;
   s_refEdge = edge;
   s_refValid = false;
   s_captureCount       = 0;
@@ -388,6 +388,7 @@ void setRefEdge(EdgePolarity edge)
 
 void setZcdEdge(EdgePolarity edge)
 {
+  if (edge != CAPTURE_RISING && edge != CAPTURE_FALLING) return;
   s_zcdEdge = edge;
   if (s_timer) {
     s_timer->setMode(2, toTimerMode(s_zcdEdge), s_zcdPin);

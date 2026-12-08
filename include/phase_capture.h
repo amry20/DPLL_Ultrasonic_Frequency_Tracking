@@ -9,7 +9,7 @@
  * Edge polarity for each channel can be selected independently:
  *   - CAPTURE_RISING   : capture on rising edge (default)
  *   - CAPTURE_FALLING  : capture on falling edge
- *   - CAPTURE_BOTH     : capture on both edges
+ *   - CAPTURE_BOTH     : legacy value, rejected because periods require one edge polarity
  *
  * Prescaler is 1 (84 MHz clock tick = ~11.9 ns resolution).
  * Rollover is 0xFFFFFFFF (32-bit full scale ~51 seconds).

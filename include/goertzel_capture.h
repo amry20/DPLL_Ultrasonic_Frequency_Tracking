@@ -47,6 +47,9 @@ struct GoertzelMetrics {
  */
 void begin();
 
+/** Stop sampling and release the ADC/DMA hardware before a mode change or restart. */
+void stop();
+
 /**
  * @brief Check if a new DMA half/full block is ready, compute Goertzel DFT at f_drive, and update metrics.
  * Call frequently from the main loop.

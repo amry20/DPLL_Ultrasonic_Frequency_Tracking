@@ -132,7 +132,8 @@ namespace eeprom_config
         // Sanity checks on loaded values
         if (isnan(cfg.kp) || isnan(cfg.ki) || isnan(cfg.kd) ||
             isnan(cfg.centerVoltage) || cfg.centerVoltage < 0.0f || cfg.centerVoltage > 3.3f ||
-            cfg.loopPeriodMs < 1 || cfg.loopPeriodMs > 1000)
+            cfg.loopPeriodMs < 1 || cfg.loopPeriodMs > 1000 ||
+            (cfg.version >= 2 && cfg.generatorSource == 0))
         {
             return false;
         }
@@ -221,9 +222,10 @@ namespace eeprom_config
         dds::setFrequency((double)dpll::getDdsCenterFreq());
 
         // Apply Goertzel CT burden model if version >= 5
-        goertzel_capture::setReferenceModel(1000.0f, 1e-9f, false);
+        goertzel_capture::setReferenceModel(1000.0f, 1e-9f, true);
         if (cfg.version >= 7) goertzel_capture::setReferenceModel(
-            cfg.refResistanceOhms, cfg.refCapacitanceFarads, cfg.refCompEnabled != 0);
+            cfg.refResistanceOhms, cfg.refCapacitanceFarads,
+            cfg.version == 7 ? true : cfg.refCompEnabled != 0);
         if (cfg.version >= 5)
         {
             const bool compEn = (cfg.version >= 6) ? (cfg.burdenCompEnabled != 0) : false;
@@ -257,7 +259,8 @@ namespace eeprom_config
             return false;
         }
 
-        if (cfg.magic != CONFIG_MAGIC || cfg.version != CONFIG_VERSION || cfg.length != sizeof(PackedConfig))
+        if (cfg.magic != CONFIG_MAGIC || cfg.version < 7 ||
+            cfg.version > CONFIG_VERSION || cfg.length != sizeof(PackedConfig))
         {
             return false;
         }
@@ -283,14 +286,7 @@ namespace eeprom_config
         bool ok = eraseConfig();
 
         // Restore factory baseline configuration to DPLL controller & hardware peripherals
-        // 1. Set DAC mode baseline gains & slew first
-        dpll::setGeneratorSource(dpll::GENERATOR_SOURCE_DAC);
-        dpll::setGains(0.000002f, 0.0002f);
-        dpll::setKd(0.0f);
-        dpll::setOutputLimits(0.0f, 3.3f);
-        dpll::setMaxSlew(30.0f);
-
-        // 2. Switch to default PWM Dither mode and set frequency baseline gains & slew
+        // Restore the PA8 PWM generator and frequency control baseline.
         dpll::setGeneratorSource(dpll::GENERATOR_SOURCE_PWM_DITHER);
         dpll::setDdsFreqLimits(20000.0f, 40000.0f);
         dpll::setDdsMaxSlew(20000.0f);

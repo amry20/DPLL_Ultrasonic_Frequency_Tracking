@@ -41,6 +41,7 @@ static volatile uint32_t s_readySequence = 0;
 static volatile uint32_t s_readyCapturedMs = 0;
 static volatile bool s_dmaFault = false;
 static bool s_running = false;
+static uint32_t s_lastRecoveryAttemptMs = 0;
 static bool s_haveMetrics = false;
 constexpr uint32_t kMaxMetricAgeMs = 5;
 
@@ -55,7 +56,7 @@ static float s_phaseOffsetDeg = 180.0f;   // 180 deg for inverted CT polarity re
 static bool  s_burdenCompEnabled = false; // Optional reactive burden compensation (disabled by default)
 static float s_refResistance = 1000.0f;
 static float s_refCapacitance = 1.0e-9f;
-static bool s_refCompEnabled = false; // Enable after confirming the physical REF filter.
+static bool s_refCompEnabled = true; // PA7 REF has a 1 kOhm / 1 nF input filter.
 
 static GoertzelMetrics s_latestMetrics{};
 
@@ -160,7 +161,10 @@ void begin()
     s_hdma_adc.Init.Mode                = DMA_CIRCULAR;
     s_hdma_adc.Init.Priority            = DMA_PRIORITY_HIGH;
     s_hdma_adc.Init.FIFOMode            = DMA_FIFOMODE_DISABLE;
-    HAL_DMA_Init(&s_hdma_adc);
+    if (HAL_DMA_Init(&s_hdma_adc) != HAL_OK) {
+        s_dmaFault = true;
+        return;
+    }
 
     // Enable DMA Interrupt in NVIC
     HAL_NVIC_SetPriority(DMA2_Stream0_IRQn, 5, 0);
@@ -239,14 +243,45 @@ void begin()
 
     // Allow both ADCs to stabilize before the first trigger.
     delayMicroseconds(3);
-    HAL_TIM_Base_Start(&s_htim3);
+    if (HAL_TIM_Base_Start(&s_htim3) != HAL_OK) {
+        s_dmaFault = true;
+        return;
+    }
 
     s_running = true;
 }
 
+void stop()
+{
+    if (!s_running && !s_dmaFault) return;
+    HAL_NVIC_DisableIRQ(DMA2_Stream0_IRQn);
+    TIM3->CR1 &= ~TIM_CR1_CEN;
+    ADC1->CR2 &= ~(ADC_CR2_DMA | ADC_CR2_DDS | ADC_CR2_ADON);
+    ADC2->CR2 &= ~ADC_CR2_ADON;
+    HAL_DMA_Abort(&s_hdma_adc);
+    HAL_DMA_DeInit(&s_hdma_adc);
+    DMA2->LIFCR = DMA_LIFCR_CTCIF0 | DMA_LIFCR_CHTIF0 |
+                  DMA_LIFCR_CTEIF0 | DMA_LIFCR_CDMEIF0 | DMA_LIFCR_CFEIF0;
+    HAL_NVIC_ClearPendingIRQ(DMA2_Stream0_IRQn);
+    ADC1->SR = 0;
+    ADC2->SR = 0;
+    s_running = false;
+    s_dmaFault = false;
+    s_haveMetrics = false;
+}
+
 bool poll(float f_drive)
 {
-    if (!s_running || s_dmaFault) return false;
+    if (s_dmaFault) {
+        const uint32_t nowMs = millis();
+        if (nowMs - s_lastRecoveryAttemptMs >= 100) {
+            s_lastRecoveryAttemptMs = nowMs;
+            stop();
+            begin();
+        }
+        return false;
+    }
+    if (!s_running) return false;
     if ((ADC1->SR & ADC_SR_OVR) || (ADC2->SR & ADC_SR_OVR)) {
         s_dmaFault = true;
         TIM3->CR1 &= ~TIM_CR1_CEN;
@@ -442,7 +477,7 @@ void resetBurdenModel()
     s_frontEndAtten     = 0.333333f;
     s_phaseOffsetDeg    = 180.0f;
     s_burdenCompEnabled = false;
-    setReferenceModel(1000.0f, 1e-9f, false);
+    setReferenceModel(1000.0f, 1e-9f, true);
 }
 
 bool isRunning()

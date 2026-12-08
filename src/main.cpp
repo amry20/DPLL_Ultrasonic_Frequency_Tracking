@@ -181,12 +181,14 @@ void setup()
   DebugPort.println(F("Sonication Controller: Initialized on PA5 (TIM4 1ms HW Timer)"));
 
   // Initialize Goertzel Dual Simultaneous ADC Front-End on PC4 (Current) & PA7 (Drive Ref) @ 750 kSPS
-  goertzel_capture::begin();
-  DebugPort.println(F("Goertzel Dual ADC Front-End: Initialized on PC4 & PA7 (750 kSPS, TIM3 TRGO)"));
+  if (s_phaseSource == PHASE_SOURCE_GOERTZEL) {
+    goertzel_capture::begin();
+    DebugPort.println(F("Goertzel Dual ADC Front-End: Initialized on PC4 & PA7 (750 kSPS, TIM3 TRGO)"));
+  }
 
   // Initialize 32-bit Input Capture on TIM2:
-  // PA0 = Reference input (Rising/Falling/Both edge trigger from configuration)
-  // PA1 = ZCD feedback input (Rising/Falling/Both edge trigger from configuration)
+  // PA0 = Reference input (Rising/Falling edge trigger from configuration)
+  // PA1 = ZCD feedback input (Rising/Falling edge trigger from configuration)
   // zcdTimeoutMs is set to 30 ms to avoid false signal-loss dropouts during sonication.
   phase_capture::begin(PA0, PA1, phase_capture::getRefEdge(), phase_capture::getZcdEdge(), 30);
   phase_capture::setEnabled(s_phaseSource == PHASE_SOURCE_ZCD);
@@ -198,7 +200,7 @@ void loop()
   sonication::enforceIdleLow();
   // Continuously poll Goertzel ADC blocks at active generator drive frequency
   const float currentDriveFreq = dpll::isFrequencyGenerator() ? dma_sqw::getFrequency() : dpll::getDdsCenterFreq();
-  goertzel_capture::poll(currentDriveFreq);
+  if (s_phaseSource == PHASE_SOURCE_GOERTZEL) goertzel_capture::poll(currentDriveFreq);
 
   processBodeSweep();
   processDPLL();
@@ -378,16 +380,7 @@ void commandProccessor()
         dpll::shutdown();
         break;
       case OPCODE_SET_VOLTAGE:
-        if (plen >= 4)
-        {
-          float v = payloadFloat();
-          if (v >= 0.0f && v <= 3.3f)
-          {
-            dpll::setManualMode(true);
-            dpll::manualSet(v);
-            DebugPort.printf("[DPLL] Manual DAC voltage set: %.3f V (loop disengaged)\n", v);
-          }
-        }
+        DebugPort.println(F("[DPLL] DAC voltage command rejected: PA8 PWM is the only generator."));
         break;
       case OPCODE_GET_VOLTAGE:
         sendFloat(OPCODE_GET_VOLTAGE, dpll::lastVoltage());
@@ -496,7 +489,7 @@ void commandProccessor()
         if (plen >= 1)
         {
           uint8_t src = pl[0];
-          if (src <= 2)
+          if (src == 1 || src == 2)
           {
             if (src == 1)
             {
@@ -504,9 +497,9 @@ void commandProccessor()
             }
             dpll::setGeneratorSource((dpll::GeneratorSource)src);
             uint8_t actualSrc = (uint8_t)dpll::getGeneratorSource();
-            const char* srcName = (actualSrc == 0) ? "DAC (CD4046)" : "PWM Dither (TIM1 PA8)";
-            DebugPort.printf("[DPLL] Generator source set to: %s\n", srcName);
+            DebugPort.printf("[DPLL] Generator source set to: PWM Dither (TIM1 PA8), id=%u\n", actualSrc);
           }
+          else DebugPort.println(F("[DPLL] DAC source rejected: PA8 PWM is the only generator."));
         }
         break;
       case OPCODE_GET_GENERATOR_SOURCE:
@@ -578,11 +571,13 @@ void commandProccessor()
         {
           uint8_t refE = pl[0];
           uint8_t zcdE = pl[1];
-          if (refE <= 2) phase_capture::setRefEdge((phase_capture::EdgePolarity)refE);
-          if (zcdE <= 2) phase_capture::setZcdEdge((phase_capture::EdgePolarity)zcdE);
-          DebugPort.printf("[CAPTURE] Edge polarity set: REF=%s, ZCD=%s\n",
-                           refE == 1 ? "FALLING" : (refE == 2 ? "BOTH" : "RISING"),
-                           zcdE == 1 ? "FALLING" : (zcdE == 2 ? "BOTH" : "RISING"));
+          if (refE <= 1 && zcdE <= 1) {
+            phase_capture::setRefEdge((phase_capture::EdgePolarity)refE);
+            phase_capture::setZcdEdge((phase_capture::EdgePolarity)zcdE);
+            DebugPort.printf("[CAPTURE] Edge polarity set: REF=%s, ZCD=%s\n",
+                             refE == 1 ? "FALLING" : "RISING",
+                             zcdE == 1 ? "FALLING" : "RISING");
+          } else DebugPort.println(F("[CAPTURE] Both-edge mode rejected: select rising or falling."));
         }
         break;
       case OPCODE_GET_CAPTURE_EDGE:
@@ -811,6 +806,8 @@ static float s_holdPhaseNs           = 0.0f;
 void setPhaseSource(PhaseSource source)
 {
   if (source == s_phaseSource) return;
+  if (source == PHASE_SOURCE_ZCD) goertzel_capture::stop();
+  else goertzel_capture::begin();
   s_phaseSource = source;
   phase_capture::setEnabled(source == PHASE_SOURCE_ZCD);
   phase_capture::resetFilterState();
@@ -1443,31 +1440,16 @@ void handleDebugCommand(const String &cmd)
     DebugPort.println(F("  eeprom        : status, test, save, load, reset, read <addr>, write <addr> <val>, dump <addr> [len]"));
     DebugPort.println(F("  dds           : status, freq <Hz>, clock [idx|preset], on, off, wave <sine|triangle|square>"));
     DebugPort.println(F("  mco [preset]  : select DDS MCLK clock preset (resolution & stability: 8mhz, 4mhz, 2mhz, 1.6mhz, 16mhz)"));
-    DebugPort.println(F("  source <dac|dds> : select generator source (CD4046 VCO vs AD9833 DDS)"));
+    DebugPort.println(F("  source <pwm> : PA8 PWM reference generator"));
     DebugPort.println(F("  ddsfreq <hz>  : set DDS center frequency"));
     DebugPort.println(F("  ddsrange <min> <max> : set DDS tracking limits (Hz)"));
-    DebugPort.println(F("  edge [ref 0..2] [zcd 0..2] : set capture edge polarity (0=rising, 1=falling, 2=both)"));
+    DebugPort.println(F("  edge [ref 0..1] [zcd 0..1] : set capture edge polarity (0=rising, 1=falling)"));
     DebugPort.println(F("  phasesrc <zcd|goertzel> : select phase measurement source (ZCD PA0/PA1 vs Goertzel PC4/PA7)"));
     DebugPort.println(F("  snap          : print snapshot summary of PC4 analog waveform"));
   }
   else if (name == "dac")
   {
-    if (arg.length() == 0)
-    {
-      DebugPort.printf("DAC now: %.3f V\n", dac::lastRaw() * (3.3f / 4095.0f));
-      return;
-    }
-    float v = arg.toFloat();
-    if (v >= 0.0f && v <= 3.3f)
-    {
-      dpll::setManualMode(true);
-      dpll::manualSet(v);
-      DebugPort.printf("DAC set to %.2f V (raw %u) - loop disabled\n", v, dac::lastRaw());
-    }
-    else
-    {
-      DebugPort.println("ERR: Voltage out of range (0.0 - 3.3 V)");
-    }
+    DebugPort.println(F("ERR: DAC generator unavailable; reference output is PA8 PWM."));
   }
   else if (name == "kp")
   {
@@ -1989,16 +1971,15 @@ void handleDebugCommand(const String &cmd)
     else if (arg == "dds" || arg == "1")
     {
       dpll::setGeneratorSource(dpll::GENERATOR_SOURCE_DDS);
-      DebugPort.println(F("Generator Source set to DDS (AD9833). Ensure physical resistor jumper is set to DDS!"));
+      DebugPort.println(F("DDS unavailable; using PA8 PWM."));
     }
     else if (arg == "dac" || arg == "0")
     {
-      dpll::setGeneratorSource(dpll::GENERATOR_SOURCE_DAC);
-      DebugPort.println(F("Generator Source set to DAC (CD4046 VCO)."));
+      DebugPort.println(F("ERR: DAC generator unavailable; reference output is PA8 PWM."));
     }
     else
     {
-      DebugPort.println(F("ERR: Invalid source. Use 'dac', 'dds', or 'pwm'."));
+      DebugPort.println(F("ERR: Invalid source. Use 'pwm'."));
     }
   }
   else if (name == "sqw" || name == "pwmdither")
@@ -2091,7 +2072,7 @@ void handleDebugCommand(const String &cmd)
   {
     if (arg.length() == 0)
     {
-      const char* edgeNames[] = {"RISING", "FALLING", "BOTH"};
+      const char* edgeNames[] = {"RISING", "FALLING"};
       DebugPort.printf("Capture edges: REF (PA0) = %s (%u), ZCD (PA1) = %s (%u)\n",
                        edgeNames[(uint8_t)phase_capture::getRefEdge()], (uint8_t)phase_capture::getRefEdge(),
                        edgeNames[(uint8_t)phase_capture::getZcdEdge()], (uint8_t)phase_capture::getZcdEdge());
@@ -2101,16 +2082,16 @@ void handleDebugCommand(const String &cmd)
       int sp2 = arg.indexOf(' ');
       int p1 = (sp2 < 0) ? arg.toInt() : arg.substring(0, sp2).toInt();
       int p2 = (sp2 < 0) ? p1 : arg.substring(sp2 + 1).toInt();
-      if (p1 >= 0 && p1 <= 2 && p2 >= 0 && p2 <= 2)
+      if (p1 >= 0 && p1 <= 1 && p2 >= 0 && p2 <= 1)
       {
         phase_capture::setRefEdge((phase_capture::EdgePolarity)p1);
         phase_capture::setZcdEdge((phase_capture::EdgePolarity)p2);
-        const char* edgeNames[] = {"RISING", "FALLING", "BOTH"};
+        const char* edgeNames[] = {"RISING", "FALLING"};
         DebugPort.printf("Capture edges set: REF=%s, ZCD=%s\n", edgeNames[p1], edgeNames[p2]);
       }
       else
       {
-        DebugPort.println(F("ERR: edge <ref 0..2> [zcd 0..2] (0=Rising, 1=Falling, 2=Both)"));
+        DebugPort.println(F("ERR: edge <ref 0..1> [zcd 0..1] (0=Rising, 1=Falling)"));
       }
     }
   }
