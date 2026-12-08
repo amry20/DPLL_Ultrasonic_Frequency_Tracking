@@ -24,6 +24,9 @@ constexpr uint32_t kSonicationPin = PA5;
 // Initialize PA5 GPIO output (default LOW) and HardwareTimer (TIM4)
 void begin();
 
+// Keep PA5 configured LOW whenever no sonication sequence is active.
+void enforceIdleLow();
+
 // Start a pulse sonication sequence
 // onTimeMs: duration of sonication ON in ms (PA5 HIGH)
 // restTimeMs: duration of pause/rest in ms (PA5 LOW)

@@ -11,8 +11,36 @@
 #include "sonication_controller.h"
 #include "adaptive_refinement.h"
 #include <HardwareSerial.h>
+
+namespace {
+// Clamp PA5 before Arduino's constructors and peripheral setup.
+void holdSonicationGateLowEarly()
+{
+  RCC->AHB1ENR |= RCC_AHB1ENR_GPIOAEN;
+  (void)RCC->AHB1ENR; // Allow the GPIO clock to reach the peripheral.
+  GPIOA->BSRR = GPIO_BSRR_BR5;
+  GPIOA->PUPDR = (GPIOA->PUPDR & ~(3U << 10)) | (2U << 10);
+  GPIOA->OTYPER &= ~GPIO_OTYPER_OT5;
+  GPIOA->MODER = (GPIOA->MODER & ~(3U << 10)) | (1U << 10);
+}
+
+using PreinitFunction = void (*)();
+__attribute__((used, section(".preinit_array")))
+PreinitFunction const holdGateBeforeArduino = holdSonicationGateLowEarly;
+} // namespace
+
 extern "C" void SystemClock_Config(void)
 {
+  // Keep the sonication gate inactive during clock setup and before setup().
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  GPIOA->BSRR = GPIO_BSRR_BR5;
+  GPIO_InitTypeDef gatePin = {0};
+  gatePin.Pin = GPIO_PIN_5;
+  gatePin.Mode = GPIO_MODE_OUTPUT_PP;
+  gatePin.Pull = GPIO_PULLDOWN;
+  gatePin.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOA, &gatePin);
+
   RCC_OscInitTypeDef RCC_OscInitStruct = {0};
   RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
 
@@ -77,6 +105,8 @@ void setPhaseSource(PhaseSource source);
 
 void setup()
 {
+  // Hold the sonication gate LOW before serial, LED self-test, or generator setup.
+  sonication::begin();
   setupSerialDebug();
   com::begin();
   pinMode(HEARTBEAT_LED, OUTPUT);
@@ -147,8 +177,7 @@ void setup()
                      dma_sqw::getResolution(dpll::getDdsCenterFreq()), dma_sqw::getFrequency());
   }
 
-  // Initialize Pulse Sonication Controller on PA5 (Hardware Timer TIM4)
-  sonication::begin();
+  // Pulse Sonication Controller on PA5 was initialized before all other peripherals.
   DebugPort.println(F("Sonication Controller: Initialized on PA5 (TIM4 1ms HW Timer)"));
 
   // Initialize Goertzel Dual Simultaneous ADC Front-End on PC4 (Current) & PA7 (Drive Ref) @ 750 kSPS
@@ -161,10 +190,12 @@ void setup()
   // zcdTimeoutMs is set to 30 ms to avoid false signal-loss dropouts during sonication.
   phase_capture::begin(PA0, PA1, phase_capture::getRefEdge(), phase_capture::getZcdEdge(), 30);
   phase_capture::setEnabled(s_phaseSource == PHASE_SOURCE_ZCD);
+  sonication::enforceIdleLow();
 }
 
 void loop()
 {
+  sonication::enforceIdleLow();
   // Continuously poll Goertzel ADC blocks at active generator drive frequency
   const float currentDriveFreq = dpll::isFrequencyGenerator() ? dma_sqw::getFrequency() : dpll::getDdsCenterFreq();
   goertzel_capture::poll(currentDriveFreq);

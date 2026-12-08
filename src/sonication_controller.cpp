@@ -82,8 +82,14 @@ void onTimerTick()
 void begin()
 {
     // Configure PA5 as digital output, default LOW
-    pinMode(kSonicationPin, OUTPUT);
-    digitalWriteFast(PA_5, LOW);
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    GPIOA->BSRR = (1U << (5 + 16)); // Load LOW before enabling output mode.
+    GPIO_InitTypeDef gatePin{};
+    gatePin.Pin = GPIO_PIN_5;
+    gatePin.Mode = GPIO_MODE_OUTPUT_PP;
+    gatePin.Pull = GPIO_PULLDOWN;
+    gatePin.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOA, &gatePin);
 
     // Initialize TIM4 as a 1 kHz (1 ms period) periodic tick timer
     if (!s_timer) {
@@ -94,9 +100,21 @@ void begin()
     }
 }
 
+void enforceIdleLow()
+{
+    if (s_state != STATE_IDLE) return;
+
+    // Restore GPIO ownership if another peripheral changed PA5 after begin().
+    if ((GPIOA->MODER & GPIO_MODER_MODER5) != GPIO_MODER_MODER5_0 ||
+        (GPIOA->OTYPER & GPIO_OTYPER_OT5) != 0U) {
+        begin();
+    }
+    GPIOA->BSRR = (1U << (5 + 16));
+}
+
 bool start(uint32_t onTimeMs, uint32_t restTimeMs, uint32_t cycles)
 {
-    if (onTimeMs == 0) {
+    if (onTimeMs == 0 || !s_timer) {
         return false;
     }
 

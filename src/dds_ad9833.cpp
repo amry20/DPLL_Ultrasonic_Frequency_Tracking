@@ -42,11 +42,10 @@ namespace dds
         // NOTE: PA8 is dedicated to TIM1_CH1 PWM Dithering output.
         // Do NOT call HAL_RCC_MCOConfig(RCC_MCO1, ...) here, as that would hijack PA8 to AF0 (MCO1)!
 
-        // 2. Update AD9833 reference frequency so frequency calculations use the new clock
-        s_dds.SetRefClock(s_currentMclkHz);
-
-        // 3. If initialized, re-apply signal to frequency registers so output transitions smoothly
+        // SetRefClock writes AD9833 registers over SPI, so never call it before
+        // begin(): PA5 is the sonication gate and SPI1 would take over the pin.
         if (s_initialized) {
+            s_dds.SetRefClock(s_currentMclkHz);
             s_dds.ApplySignal(s_currentWave, REG0, s_currentFreq);
             s_dds.EnableOutput(s_enabled);
         }
@@ -122,6 +121,7 @@ namespace dds
 
         // 3. Initialize AD9833 with SPI bus
         s_dds.Begin(&SPI);
+        s_dds.SetRefClock(s_currentMclkHz);
 
         s_currentFreq = defaultFreqHz;
         s_currentWave = wave;
