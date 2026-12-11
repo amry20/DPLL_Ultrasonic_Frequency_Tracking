@@ -8,11 +8,12 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include "phase_source.h"
 
 namespace eeprom_config
 {
     static constexpr uint32_t CONFIG_MAGIC = 0x44504C31; // "DPL1" in ASCII
-    static constexpr uint16_t CONFIG_VERSION = 8;
+    static constexpr uint16_t CONFIG_VERSION = 9;
     static constexpr uint16_t EEPROM_CONFIG_ADDR = 0x0000;
 
     struct PackedConfig
@@ -53,6 +54,7 @@ namespace eeprom_config
         float refResistanceOhms;
         float refCapacitanceFarads;
         uint8_t refCompEnabled;
+        uint8_t phaseSource;           // Version 9: 0=ZCD, 1=Goertzel
         uint32_t crc32;
     } __attribute__((packed));
 
@@ -60,13 +62,14 @@ namespace eeprom_config
      * @brief Save the currently active DPLL controller configuration to EEPROM.
      * @return true if written and verified successfully, false otherwise.
      */
-    bool saveCurrentConfig();
+    bool saveCurrentConfig(PhaseSource phaseSource);
 
     /**
-     * @brief Load DPLL controller configuration from EEPROM and apply it to controller.
+     * @brief Apply the controller configuration and return the selected phase source
+     *        for the caller to apply. On failure, phaseSource is unchanged.
      * @return true if valid configuration was found and applied, false otherwise.
      */
-    bool loadSavedConfig();
+    bool loadSavedConfig(PhaseSource &phaseSource);
 
     /**
      * @brief Check whether a valid configuration exists in EEPROM (valid magic & CRC).

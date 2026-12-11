@@ -30,7 +30,34 @@ namespace eeprom_config
         return ~crc;
     }
 
-    bool saveCurrentConfig()
+    static bool hasValidHeaderAndCrc(const PackedConfig &cfg)
+    {
+        if (cfg.magic != CONFIG_MAGIC || cfg.version < 1 || cfg.version > CONFIG_VERSION)
+        {
+            return false;
+        }
+
+        // For older records, read the CRC at its original offset.
+        const size_t crcLen = (cfg.version >= 9) ? offsetof(PackedConfig, crc32)
+                            : (cfg.version >= 7) ? offsetof(PackedConfig, phaseSource)
+                            : (cfg.version == 6) ? offsetof(PackedConfig, refResistanceOhms)
+                            : (cfg.version == 5) ? offsetof(PackedConfig, burdenCompEnabled)
+                            : (cfg.version >= 2) ? offsetof(PackedConfig, rBurdenOhms)
+                                                 : 56;
+        uint32_t storedCrc;
+        if (cfg.length != crcLen + sizeof(storedCrc))
+        {
+            return false;
+        }
+
+        const uint8_t *bytes = reinterpret_cast<const uint8_t *>(&cfg);
+        memcpy(&storedCrc, bytes + crcLen, sizeof(storedCrc));
+        return storedCrc == calcCrc32(bytes, crcLen) &&
+               (cfg.version < 9 || cfg.phaseSource == PHASE_SOURCE_ZCD ||
+                cfg.phaseSource == PHASE_SOURCE_GOERTZEL);
+    }
+
+    bool saveCurrentConfig(PhaseSource phaseSource)
     {
         if (!eeprom::isConnected())
         {
@@ -76,6 +103,7 @@ namespace eeprom_config
         cfg.refResistanceOhms = bm.refResistanceOhms;
         cfg.refCapacitanceFarads = bm.refCapacitanceFarads;
         cfg.refCompEnabled = bm.refCompEnabled ? 1 : 0;
+        cfg.phaseSource = static_cast<uint8_t>(phaseSource);
 
         // Calculate CRC32 over all fields except the crc32 field itself
         size_t crcLen = offsetof(PackedConfig, crc32);
@@ -96,7 +124,7 @@ namespace eeprom_config
         return (memcmp(&cfg, &verify, sizeof(cfg)) == 0);
     }
 
-    bool loadSavedConfig()
+    bool loadSavedConfig(PhaseSource &phaseSource)
     {
         if (!eeprom::isConnected())
         {
@@ -109,29 +137,15 @@ namespace eeprom_config
             return false;
         }
 
-        if (cfg.magic != CONFIG_MAGIC || (cfg.version < 1 || cfg.version > CONFIG_VERSION))
-        {
-            return false;
-        }
-
-        // Legacy v1..v4 configs had crc32 right after ddsMaxSlew (offsetof rBurdenOhms)
-        size_t crcLen = (cfg.version >= 7) ? offsetof(PackedConfig, crc32)
-                      : (cfg.version == 6) ? offsetof(PackedConfig, refResistanceOhms)
-                      : (cfg.version == 5) ? offsetof(PackedConfig, burdenCompEnabled)
-                      : (cfg.version >= 2) ? offsetof(PackedConfig, rBurdenOhms)
-                                           : 56;
-        uint32_t expectedCrc = calcCrc32(reinterpret_cast<const uint8_t *>(&cfg), crcLen);
-        if (cfg.length != crcLen + sizeof(uint32_t)) return false;
-        uint32_t storedCrc;
-        memcpy(&storedCrc, reinterpret_cast<const uint8_t *>(&cfg) + crcLen, sizeof(storedCrc));
-        if (storedCrc != expectedCrc)
+        if (!hasValidHeaderAndCrc(cfg))
         {
             return false;
         }
 
         // Sanity checks on loaded values
-        if (isnan(cfg.kp) || isnan(cfg.ki) || isnan(cfg.kd) ||
-            isnan(cfg.centerVoltage) || cfg.centerVoltage < 0.0f || cfg.centerVoltage > 3.3f ||
+        if (!isfinite(cfg.kp) || !isfinite(cfg.ki) || !isfinite(cfg.kd) ||
+            !isfinite(cfg.targetPhase) ||
+            !isfinite(cfg.centerVoltage) || cfg.centerVoltage < 0.0f || cfg.centerVoltage > 3.3f ||
             cfg.loopPeriodMs < 1 || cfg.loopPeriodMs > 1000 ||
             (cfg.version >= 2 && cfg.generatorSource == 0))
         {
@@ -243,6 +257,8 @@ namespace eeprom_config
             goertzel_capture::resetBurdenModel();
         }
 
+        phaseSource = cfg.version >= 9 ? static_cast<PhaseSource>(cfg.phaseSource)
+                                       : kDefaultPhaseSource;
         return true;
     }
 
@@ -259,15 +275,7 @@ namespace eeprom_config
             return false;
         }
 
-        if (cfg.magic != CONFIG_MAGIC || cfg.version < 7 ||
-            cfg.version > CONFIG_VERSION || cfg.length != sizeof(PackedConfig))
-        {
-            return false;
-        }
-
-        size_t crcLen = offsetof(PackedConfig, crc32);
-        uint32_t expectedCrc = calcCrc32(reinterpret_cast<const uint8_t *>(&cfg), crcLen);
-        return (cfg.crc32 == expectedCrc);
+        return hasValidHeaderAndCrc(cfg);
     }
 
     bool eraseConfig()

@@ -17,6 +17,10 @@ These compile the production USB parser and phase estimator with fake I/O,
 exercise partial/malformed/max-size packets and USB backpressure, stress DMA
 buffer ownership with delayed consumers, and validate PWM periods over 1-100 kHz.
 The ZCD checks include REF loss, timer rollover and long capture windows.
+The EEPROM checks cover both phase sources, corrupted records, and loading a
+version 8 record without losing its other settings.
+The shutdown checks cover blocked PWM re-enable and sonication restart, plus
+rejection of non-finite phase and PID inputs.
 
 Firmware build and ST-Link programming:
     pio run
@@ -25,9 +29,19 @@ Firmware build and ST-Link programming:
 On hardware, verify the ADC block counter continues increasing (about 732/s),
 no ADC/DMA error is set, the selected capture source matches TIM2 enable state,
 and the host can still read configuration/status and dual-channel snapshots.
+With sonication off, select ZCD, run Save EEPROM, restart, and verify the host
+still reports ZCD. Repeat for Goertzel to verify both selections persist.
+
+With the power stage disabled and a logic analyzer on PA5 and PA8:
+- During a multi-point sweep, send Stop Sonication during a pulse, then repeat
+  during the rest gap. Verify PA5 stays low and the sweep reports ABORTED.
+- During a sweep, send Shutdown Loop. Verify PA5 stays low and PA8 has no
+  PWM, even after a new Start Sonication/Sweep, Reset Loop, or Load EEPROM.
+  Explicit Run/Enable should restore tracking without restarting sonication.
 
 USB smoke checks after upload (pyserial required, sonication remains off):
     python test/hardware_usb_smoke.py --port COM20
 
 Checks firmware version, maximum-size frames, recovery after truncation, and
-both 240-sample ADC waveform packets. Close the DAQ connection before running.
+both 240-sample ADC waveform packets. Select Goertzel before running this check
+and close the DAQ connection.

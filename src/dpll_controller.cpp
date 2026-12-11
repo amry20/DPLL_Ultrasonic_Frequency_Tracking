@@ -11,6 +11,8 @@
 #include "dds_ad9833.h"
 #include "dma_dithering_sqw.h"
 #include "phase_capture.h"
+#include "output_interlock.h"
+#include <cmath>
 
 namespace dpll {
 
@@ -88,34 +90,27 @@ bool isFrequencyGenerator()
 void begin(float centerVoltage, float kp, float ki, float kd)
 {
   s_centerVoltage = centerVoltage;
-  if (isFrequencyGenerator()) {
-    s_ddsKp = kp;
-    s_ddsKi = ki;
-    s_ddsKd = kd;
-  } else {
-    s_dacKp = kp;
-    s_dacKi = ki;
-    s_dacKd = kd;
-  }
+  setGains(kp, ki);
+  setKd(kd);
   s_integral = 0.0f;
   s_outputVoltage = centerVoltage;
   s_outputFreq = s_ddsCenterFreq;
   s_haveLastError = false;
-  s_enabled = true;
+  s_enabled = !output_interlock::isShutdown();
 
   if (s_generatorSource == GENERATOR_SOURCE_PWM_DITHER) {
     dac::setVoltage(1.65f); // park DAC
     dma_sqw::begin(s_outputFreq);
-    dma_sqw::enableOutput(true);
+    dma_sqw::enableOutput(s_enabled);
   } else if (s_generatorSource == GENERATOR_SOURCE_DDS) {
     dac::setVoltage(1.65f); // park DAC
     dds::setFrequency((double)s_outputFreq);
-    dds::enableOutput(true);
+    dds::enableOutput(s_enabled);
   } else {
     dac::setVoltage(s_outputVoltage);
     // Keep DDS alive at configured frequency for scope testing / dual monitoring
     dds::setFrequency((double)s_outputFreq);
-    dds::enableOutput(true);
+    dds::enableOutput(s_enabled);
   }
 }
 
@@ -246,7 +241,7 @@ float lastFrequency()
 
 void setTargetPhase(float targetNs)
 {
-  s_targetPhaseNs = targetNs;
+  if (std::isfinite(targetNs)) s_targetPhaseNs = targetNs;
 }
 
 void setCenterVoltage(float centerV)
@@ -263,6 +258,7 @@ void setCenterVoltage(float centerV)
 
 void setGains(float kp, float ki)
 {
+  if (!std::isfinite(kp) || !std::isfinite(ki)) return;
   if (isFrequencyGenerator()) {
     s_ddsKp = kp;
     s_ddsKi = ki;
@@ -274,6 +270,7 @@ void setGains(float kp, float ki)
 
 void setKd(float kd)
 {
+  if (!std::isfinite(kd)) return;
   if (isFrequencyGenerator()) {
     s_ddsKd = kd;
   } else {
@@ -301,6 +298,7 @@ void setMaxSlew(float ratePerSecond)
 
 void enable(bool on)
 {
+  if (on && output_interlock::isShutdown()) return;
   if (on && !s_enabled) {
     if (isFrequencyGenerator()) {
       s_integral = s_outputFreq - s_ddsCenterFreq;
@@ -343,7 +341,7 @@ void reset()
 
 void restartAtVoltage(float startingVoltage)
 {
-  if (s_manualMode) return; // Do not disturb manual test mode
+  if (s_manualMode || output_interlock::isShutdown()) return;
   if (startingVoltage < s_minVoltage) startingVoltage = s_minVoltage;
   if (startingVoltage > s_maxVoltage) startingVoltage = s_maxVoltage;
   s_outputVoltage = startingVoltage;
@@ -356,7 +354,7 @@ void restartAtVoltage(float startingVoltage)
 
 void restartAtFrequency(float startingFreq)
 {
-  if (s_manualMode) return; // Do not disturb manual test mode
+  if (s_manualMode || output_interlock::isShutdown()) return;
   if (startingFreq < s_ddsMinFreq) startingFreq = s_ddsMinFreq;
   if (startingFreq > s_ddsMaxFreq) startingFreq = s_ddsMaxFreq;
   s_outputFreq = startingFreq;
@@ -373,7 +371,8 @@ void restartAtFrequency(float startingFreq)
 
 float update(float phaseErrorNs, float dtSeconds)
 {
-  if (!s_enabled) {
+  if (!s_enabled || output_interlock::isShutdown() ||
+      !std::isfinite(phaseErrorNs) || !std::isfinite(dtSeconds)) {
     return isFrequencyGenerator() ? s_outputFreq : s_outputVoltage;
   }
 
@@ -546,7 +545,7 @@ void manualSet(float voltage)
 
 void manualSetFreq(float freqHz)
 {
-  if (!dma_sqw::isSupportedFrequency(freqHz)) return;
+  if (output_interlock::isShutdown() || !dma_sqw::isSupportedFrequency(freqHz)) return;
   s_manualMode = true;
   s_enabled = false;
   s_integral = 0.0f;

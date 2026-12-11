@@ -8,6 +8,7 @@
  */
 
 #include "sonication_controller.h"
+#include "output_interlock.h"
 #include <HardwareTimer.h>
 
 namespace sonication {
@@ -114,7 +115,7 @@ void enforceIdleLow()
 
 bool start(uint32_t onTimeMs, uint32_t restTimeMs, uint32_t cycles)
 {
-    if (onTimeMs == 0 || !s_timer) {
+    if (output_interlock::isShutdown() || onTimeMs == 0 || !s_timer) {
         return false;
     }
 

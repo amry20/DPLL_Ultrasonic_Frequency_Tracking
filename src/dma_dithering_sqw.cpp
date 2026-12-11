@@ -7,6 +7,7 @@
  */
 
 #include "dma_dithering_sqw.h"
+#include "output_interlock.h"
 #include "stm32f4xx.h"
 #include <Arduino.h>
 
@@ -83,6 +84,7 @@ namespace dma_sqw
 
     void enableOutput(bool enable)
     {
+        enable = enable && !output_interlock::isShutdown();
         s_enabled = enable;
         if (!s_initialized) return;
 
@@ -149,8 +151,8 @@ namespace dma_sqw
         TIM1->CCR1  = (uint16_t)(s_activeBase / 2);
         TIM1->CCMR1 = (6U << TIM_CCMR1_OC1M_Pos)   // PWM Mode 1
                     | TIM_CCMR1_OC1PE;            // CCR1 Preload Enable
-        TIM1->CCER  = TIM_CCER_CC1E;              // Enable CH1 output
-        TIM1->BDTR  = TIM_BDTR_MOE;               // Main Output Enable (advanced timer)
+        TIM1->CCER  = 0;                         // Keep output muted during reinitialization
+        TIM1->BDTR  = 0;
         TIM1->CR1   = TIM_CR1_ARPE;               // ARR Preload Enable
         TIM1->EGR   = TIM_EGR_UG;                 // Force update generation to transfer preloads
 
@@ -176,7 +178,7 @@ namespace dma_sqw
         TIM1->CR1  |= TIM_CR1_CEN;
 
         s_initialized = true;
-        s_enabled     = true;
+        enableOutput(true);                      // Honors the shutdown latch
     }
 
 } // namespace dma_sqw

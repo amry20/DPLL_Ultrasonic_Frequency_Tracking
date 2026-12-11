@@ -10,6 +10,7 @@
 #include "dma_dithering_sqw.h"
 #include "sonication_controller.h"
 #include "adaptive_refinement.h"
+#include "output_interlock.h"
 #include <HardwareSerial.h>
 
 namespace {
@@ -88,6 +89,7 @@ void processSerialDebugCommand();
 void processDPLL();
 void processBodeSweep();
 bool isBodeSweepActive();
+void stopBodeSweep();
 void debugPrint();
 void sendMonitorStream();
 void commandProccessor();
@@ -96,12 +98,45 @@ void setupSerialDebug();
 // Default values are set there; use opcode or UART command to change at runtime.
 HardwareSerial DebugPort(PA10, PA9); // RX, TX
 
-enum PhaseSource : uint8_t {
-  PHASE_SOURCE_ZCD      = 0, // Input Capture on PA0 (REF) & PA1 (ZCD)
-  PHASE_SOURCE_GOERTZEL = 1  // Dual Simultaneous ADC on PC4 (Current) & PA7 (Drive Ref)
-};
-static PhaseSource s_phaseSource = PHASE_SOURCE_GOERTZEL; // Default to robust Goertzel front-end
+static PhaseSource s_phaseSource = kDefaultPhaseSource;
 void setPhaseSource(PhaseSource source);
+
+static void stopAllSonication()
+{
+  sonication::stop();
+  stopBodeSweep(); // Also cancel pulses that have not started yet.
+}
+
+static void shutdownOutputs()
+{
+  output_interlock::latchShutdown();
+  sonication::stop();
+  dpll::shutdown();
+  stopBodeSweep();
+}
+
+static void resumeClosedLoop()
+{
+  output_interlock::resume();
+  dpll::setManualMode(false);
+  dpll::enable(true);
+}
+
+static bool loadEepromConfigAtRuntime()
+{
+  PhaseSource source = s_phaseSource;
+  if (!eeprom_config::loadSavedConfig(source)) return false;
+  setPhaseSource(source);
+  return true;
+}
+
+static bool resetEepromConfig()
+{
+  const bool ok = eeprom_config::resetConfig();
+  // Like the other runtime settings, reset the phase source even if erase fails.
+  setPhaseSource(kDefaultPhaseSource);
+  return ok;
+}
 
 void setup()
 {
@@ -132,7 +167,8 @@ void setup()
   }
 
   // 2. Load configuration from EEPROM first, or establish default parameters
-  if (eeprom_config::loadSavedConfig())
+  // Restore the selection before starting either capture backend.
+  if (eeprom_config::loadSavedConfig(s_phaseSource))
   {
     DebugPort.println(F("EEPROM: Saved DPLL configuration loaded and applied."));
   }
@@ -364,8 +400,8 @@ void commandProccessor()
         if (plen >= 1)
         {
           bool on = pl[0] != 0;
-          dpll::setManualMode(!on);
-          if (on) dpll::enable(true);
+          if (on) resumeClosedLoop();
+          else dpll::setManualMode(true);
         }
         break;
       case OPCODE_GET_LOOP_ENABLE:
@@ -377,7 +413,7 @@ void commandProccessor()
         dpll::enable(true);
         break;
       case OPCODE_SHUTDOWN_LOOP:
-        dpll::shutdown();
+        shutdownOutputs();
         break;
       case OPCODE_SET_VOLTAGE:
         DebugPort.println(F("[DPLL] DAC voltage command rejected: PA8 PWM is the only generator."));
@@ -411,6 +447,8 @@ void commandProccessor()
           if (on) {
             dpll::enable(false);
             DebugPort.println("[DPLL] Manual test mode engaged (closed loop disabled)");
+          } else if (output_interlock::isShutdown()) {
+            DebugPort.println(F("[DPLL] Shutdown active; explicit Run/Enable required."));
           } else {
             dpll::enable(true);
             DebugPort.println("[DPLL] Closed loop tracking resumed");
@@ -463,7 +501,7 @@ void commandProccessor()
       }
       case OPCODE_SAVE_CONFIG_EEPROM:
       {
-        bool ok = eeprom_config::saveCurrentConfig();
+        bool ok = eeprom_config::saveCurrentConfig(s_phaseSource);
         uint8_t st = ok ? 1 : 0;
         com::sendPacket(OPCODE_SAVE_CONFIG_EEPROM, 0, &st, 1);
         DebugPort.printf("[EEPROM] Save configuration: %s\n", ok ? "OK" : "FAILED");
@@ -471,7 +509,7 @@ void commandProccessor()
       }
       case OPCODE_LOAD_CONFIG_EEPROM:
       {
-        bool ok = eeprom_config::loadSavedConfig();
+        bool ok = loadEepromConfigAtRuntime();
         uint8_t st = ok ? 1 : 0;
         com::sendPacket(OPCODE_LOAD_CONFIG_EEPROM, 0, &st, 1);
         DebugPort.printf("[EEPROM] Load configuration: %s\n", ok ? "OK" : "FAILED");
@@ -479,7 +517,7 @@ void commandProccessor()
       }
       case OPCODE_RESET_CONFIG_EEPROM:
       {
-        bool ok = eeprom_config::resetConfig();
+        bool ok = resetEepromConfig();
         uint8_t st = ok ? 1 : 0;
         com::sendPacket(OPCODE_RESET_CONFIG_EEPROM, 0, &st, 1);
         DebugPort.printf("[EEPROM] Reset configuration: %s\n", ok ? "OK" : "FAILED");
@@ -616,15 +654,16 @@ void commandProccessor()
           memcpy(&cycles, pl + 8, 4);
 
           // Sonication gate (PA5) is fully independent of the generator / DPLL tracking.
-          sonication::start(onTimeMs, restTimeMs, cycles);
+          const bool started = sonication::start(onTimeMs, restTimeMs, cycles);
           sonication::Status st = sonication::getStatus();
           com::sendPacket(OPCODE_GET_SONICATION_STATUS, 0, (const uint8_t *)&st, sizeof(st));
-          DebugPort.printf("[SONICATION] Started: On=%u ms, Rest=%u ms, Cycles=%u\n", onTimeMs, restTimeMs, cycles);
+          if (started) DebugPort.printf("[SONICATION] Started: On=%u ms, Rest=%u ms, Cycles=%u\n", onTimeMs, restTimeMs, cycles);
+          else DebugPort.println(F("[SONICATION] Start rejected: shutdown active or invalid request."));
         }
         break;
       case OPCODE_STOP_SONICATION:
       {
-        sonication::stop();
+        stopAllSonication();
         sonication::Status st = sonication::getStatus();
         com::sendPacket(OPCODE_GET_SONICATION_STATUS, 0, (const uint8_t *)&st, sizeof(st));
         DebugPort.println(F("[SONICATION] Stopped / Aborted"));
@@ -657,7 +696,6 @@ void commandProccessor()
         break;
       case OPCODE_STOP_BODE_SWEEP:
       {
-        extern void stopBodeSweep();
         stopBodeSweep();
         break;
       }
@@ -1020,6 +1058,13 @@ void processDPLL()
 
   uint32_t nowMs = millis();
 
+  if (output_interlock::isShutdown()) {
+    s_dpllState = STATE_NO_SIGNAL;
+    s_haveFilteredPhase = false;
+    digitalWriteFast(LOCK_INDICATOR_LED_PN, LOW);
+    lastDacUpdate = nowMs;
+    return;
+  }
   if (isBodeSweepActive()) {
     lastDacUpdate = nowMs;
     return;
@@ -1430,6 +1475,7 @@ void handleDebugCommand(const String &cmd)
     DebugPort.println(F("  kd <val>      : set derivative gain (V/ns/s)"));
     DebugPort.println(F("  center <volt> : set center voltage"));
     DebugPort.println(F("  target <ns>   : set lock delay (ns)"));
+    DebugPort.println(F("  shutdown      : abort sonication/sweep and mute PWM until run"));
     DebugPort.println(F("  slew <V/s>    : set max DAC slew rate (V/s)"));
     DebugPort.println(F("  loop <ms>     : set control loop period (ms)"));
     DebugPort.println(F("  gain          : show current gains"));
@@ -1484,9 +1530,15 @@ void handleDebugCommand(const String &cmd)
   }
   else if (name == "target")
   {
-    float v = arg.toFloat();
-    dpll::setTargetPhase(v);
-    DebugPort.printf("Target phase = %.1f ns\n", v);
+    const char *input = arg.c_str();
+    char *end;
+    const float v = strtof(input, &end);
+    if (end != input && *end == '\0' && isfinite(v)) {
+      dpll::setTargetPhase(v);
+      DebugPort.printf("Target phase = %.1f ns\n", v);
+    } else {
+      DebugPort.println(F("ERR: target must be a finite number."));
+    }
   }
   else if (name == "gain")
   {
@@ -1533,13 +1585,18 @@ void handleDebugCommand(const String &cmd)
     dpll::setManualMode(false);
     dpll::reset();
     dpll::enable(true);
-    DebugPort.println("Controller reset to center voltage, loop enabled");
+    DebugPort.println(output_interlock::isShutdown() ? F("Controller reset; shutdown stays active until run.")
+                                                       : F("Controller reset to center; loop enabled."));
   }
   else if (name == "run")
   {
-    dpll::setManualMode(false);
-    dpll::enable(true);
+    resumeClosedLoop();
     DebugPort.println("Control loop enabled (closed-loop DPLL tracking active)");
+  }
+  else if (name == "shutdown")
+  {
+    shutdownOutputs();
+    DebugPort.println(F("Outputs shut down; use 'run' to resume."));
   }
   else if (name == "stop" || name == "manual")
   {
@@ -1762,7 +1819,7 @@ void handleDebugCommand(const String &cmd)
     }
     else if (subCmd == "save")
     {
-      if (eeprom_config::saveCurrentConfig())
+      if (eeprom_config::saveCurrentConfig(s_phaseSource))
       {
         DebugPort.println(F("EEPROM: Configuration successfully saved to 24LC16B!"));
       }
@@ -1773,7 +1830,7 @@ void handleDebugCommand(const String &cmd)
     }
     else if (subCmd == "load")
     {
-      if (eeprom_config::loadSavedConfig())
+      if (loadEepromConfigAtRuntime())
       {
         DebugPort.println(F("EEPROM: Configuration successfully loaded and applied!"));
       }
@@ -1784,7 +1841,7 @@ void handleDebugCommand(const String &cmd)
     }
     else if (subCmd == "reset" || subCmd == "erase")
     {
-      if (eeprom_config::resetConfig())
+      if (resetEepromConfig())
       {
         DebugPort.println(F("EEPROM: Configuration reset to factory defaults and memory erased."));
       }
@@ -2021,7 +2078,8 @@ void handleDebugCommand(const String &cmd)
     else if (subCmd == "on")
     {
       dma_sqw::enableOutput(true);
-      DebugPort.println(F("PWM Dither output ENABLED"));
+      DebugPort.println(dma_sqw::isOutputEnabled() ? F("PWM Dither output ENABLED")
+                                                  : F("PWM output not enabled; check shutdown state."));
     }
     else if (subCmd == "off")
     {
@@ -2255,7 +2313,7 @@ bool isBodeSweepActive()
 
 void startBodeSweep(float startFreq, float stopFreq, float stepFreq, uint32_t pulseOnMs, uint32_t restGapMs)
 {
-  if (isBodeSweepActive()) return;
+  if (output_interlock::isShutdown() || isBodeSweepActive()) return;
   if (!dma_sqw::isSupportedFrequency(startFreq) || !dma_sqw::isSupportedFrequency(stopFreq) ||
       !isfinite(stepFreq) || stopFreq < startFreq || stepFreq < 0.5f)
   {
@@ -2297,7 +2355,8 @@ void startBodeSweep(float startFreq, float stopFreq, float stepFreq, uint32_t pu
 
 void startAdaptiveSweep(float low, float high, float resolution, uint32_t pulse, uint32_t gap, uint8_t mode, uint16_t budget, uint8_t stagePoints)
 {
-  if (isBodeSweepActive() || s_phaseSource != PHASE_SOURCE_GOERTZEL || pulse < 15 || pulse > 10000 ||
+  if (output_interlock::isShutdown() || isBodeSweepActive() ||
+      s_phaseSource != PHASE_SOURCE_GOERTZEL || pulse < 15 || pulse > 10000 ||
       gap < 10 || gap > 30000 ||
       !s_adaptiveSearch.begin(low, high, resolution, mode, budget, stagePoints)) return;
   startBodeSweep(low, high, fmaxf(0.5f, (high - low) / (budget - 1)), pulse, gap);
@@ -2334,17 +2393,21 @@ void stopBodeSweep()
   s_bodePhase = BODE_IDLE;
   s_adaptiveSweep = false;
 
-  // Restore DPLL closed-loop control at configured center frequency
-  dpll::setManualMode(false);
-  dpll::reset();
-  dpll::enable(true);
-
-  DebugPort.println(F("[BODE] Aborted -> Restored closed-loop DPLL"));
+  // A normal abort may resume tracking, but a shutdown must keep PA8 muted.
+  if (!output_interlock::isShutdown()) {
+    dpll::reset();
+    dpll::enable(true);
+  }
+  DebugPort.println(F("[BODE] Aborted"));
 }
 
 void processBodeSweep()
 {
   if (s_bodePhase == BODE_IDLE) return;
+  if (output_interlock::isShutdown()) {
+    stopBodeSweep();
+    return;
+  }
 
   const uint32_t nowMs     = millis();
   const uint32_t elapsedMs = nowMs - s_bodePhaseMs;
@@ -2368,7 +2431,10 @@ void processBodeSweep()
     case BODE_PRE_FREQ_SETTLE:
       if (elapsedMs >= 5U) {
         // Trigger 1 short sonication pulse on PA5
-        sonication::start(s_bodePulseOnMs, 0U, 1U);
+        if (!sonication::start(s_bodePulseOnMs, 0U, 1U)) {
+          stopBodeSweep();
+          return;
+        }
         s_bodePhaseMs = nowMs;
         s_bodePhase   = BODE_PULSE_RINGUP;
       }
