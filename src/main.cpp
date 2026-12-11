@@ -111,6 +111,7 @@ static void shutdownOutputs()
 {
   output_interlock::latchShutdown();
   sonication::stop();
+  dpll::invalidateTrackingMemory();
   dpll::shutdown();
   stopBodeSweep();
 }
@@ -610,6 +611,9 @@ void commandProccessor()
           uint8_t refE = pl[0];
           uint8_t zcdE = pl[1];
           if (refE <= 1 && zcdE <= 1) {
+            if (refE != phase_capture::getRefEdge() || zcdE != phase_capture::getZcdEdge()) {
+              dpll::invalidateTrackingMemory();
+            }
             phase_capture::setRefEdge((phase_capture::EdgePolarity)refE);
             phase_capture::setZcdEdge((phase_capture::EdgePolarity)zcdE);
             DebugPort.printf("[CAPTURE] Edge polarity set: REF=%s, ZCD=%s\n",
@@ -844,6 +848,7 @@ static float s_holdPhaseNs           = 0.0f;
 void setPhaseSource(PhaseSource source)
 {
   if (source == s_phaseSource) return;
+  dpll::invalidateTrackingMemory();
   if (source == PHASE_SOURCE_ZCD) goertzel_capture::stop();
   else goertzel_capture::begin();
   s_phaseSource = source;
@@ -1189,8 +1194,10 @@ void processDPLL()
         break;
       case dpll::SIGNAL_LOSS_FREEZE:
       default:
-        if (dpll::haveLockedCenter() && s_haveParkV && !dpll::isFreezeTimedOut()) {
-          // Park at the confirmed operating point near resonance while lock memory is valid.
+        // Park only on the loss transition. Prefer the guarded TRACK/LOCK
+        // checkpoint over an old lock, so partial correction survives pulses.
+        if (wasActive && !dpll::parkFrequencyTracking() &&
+            dpll::haveLockedCenter() && s_haveParkV && !dpll::isFreezeTimedOut()) {
           const float parkV = restartValue(dpll::getCenterVoltage());
           if (dpll::isFrequencyGenerator()) {
             dpll::restartAtFrequency(parkV);
@@ -1215,11 +1222,13 @@ void processDPLL()
       dpll::reset();
       DebugPort.printf("[DPLL] Re-acquire: reset to center\n");
     } else {
-      // FREEZE / Resume (within timeout): start from the locked center point (or held frequency/voltage)
+      // Resume with a valid tracking checkpoint first; otherwise use the old
+      // locked/held value. Only fresh feedback can resume the control loop.
       if (dpll::isFrequencyGenerator()) {
-        float resumeF = restartValue(dpll::lastFrequency());
-        dpll::restartAtFrequency(resumeF);
-        DebugPort.printf("[DPLL] Re-acquire: resume at Freq: %.1f Hz\n", resumeF);
+        const bool resumed = dpll::resumeFrequencyTracking();
+        if (!resumed) dpll::restartAtFrequency(restartValue(dpll::lastFrequency()));
+        DebugPort.printf("[DPLL] Re-acquire: %.1f Hz (%s)\n",
+                         dpll::lastFrequency(), resumed ? "tracking checkpoint" : "locked/held or center");
       } else {
         float resumeV = restartValue(dpll::lastVoltage());
         dpll::restartAtVoltage(resumeV);
@@ -1370,6 +1379,7 @@ void processDPLL()
     railClampCount++;
   } else {
     railClampCount = 0;
+    if (!usedFallback) dpll::recordFrequencyTracking(nowMs);
   }
 
   // Rail Clamping: dpll::update() already clamps within limits with anti-windup.
@@ -2142,6 +2152,9 @@ void handleDebugCommand(const String &cmd)
       int p2 = (sp2 < 0) ? p1 : arg.substring(sp2 + 1).toInt();
       if (p1 >= 0 && p1 <= 1 && p2 >= 0 && p2 <= 1)
       {
+        if (p1 != phase_capture::getRefEdge() || p2 != phase_capture::getZcdEdge()) {
+          dpll::invalidateTrackingMemory();
+        }
         phase_capture::setRefEdge((phase_capture::EdgePolarity)p1);
         phase_capture::setZcdEdge((phase_capture::EdgePolarity)p2);
         const char* edgeNames[] = {"RISING", "FALLING"};

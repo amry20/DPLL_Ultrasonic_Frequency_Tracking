@@ -123,6 +123,14 @@ namespace dpll
     // (bumpless restart in DDS mode).
     void restartAtFrequency(float startingFreq);
 
+    // Checkpoint the actual generator output and PI accumulator after a trusted
+    // frequency-mode update. On short FREEZE gaps, hold a guarded checkpoint
+    // and restore the accumulator when valid feedback returns.
+    void recordFrequencyTracking(uint32_t nowMs);
+    bool parkFrequencyTracking();
+    bool resumeFrequencyTracking();
+    void invalidateTrackingMemory();
+
     // Current configuration getters (for UART status/tuning).
     float getKp();
     float getKi();

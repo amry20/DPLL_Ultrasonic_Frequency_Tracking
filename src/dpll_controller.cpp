@@ -80,6 +80,37 @@ uint32_t s_signalAbsentSince   = 0;    // millis() when signal first went absent
 bool     s_signalWasAbsent     = false;
 bool     s_freezeTimedOut      = false;
 
+// At the minimum 1 ms control interval, this spans the 20 ms tail guard.
+constexpr uint8_t kTrackingHistorySize = 32;
+constexpr uint32_t kTrackingTailGuardMs = 20;
+struct FrequencyCheckpoint {
+  uint32_t ms;
+  float outputHz;
+  float integralHz;
+};
+FrequencyCheckpoint s_trackingHistory[kTrackingHistorySize];
+uint8_t s_trackingHistoryHead = 0;
+uint8_t s_trackingHistoryCount = 0;
+FrequencyCheckpoint s_resumeTracking{};
+bool s_haveResumeTracking = false;
+
+void clearTrackingHistory()
+{
+  s_trackingHistoryHead = s_trackingHistoryCount = 0;
+}
+
+bool validCheckpoint(const FrequencyCheckpoint &point)
+{
+  return point.outputHz >= s_ddsMinFreq && point.outputHz <= s_ddsMaxFreq &&
+         point.integralHz >= s_ddsMinFreq && point.integralHz <= s_ddsMaxFreq;
+}
+
+void applyTrackingFrequency(float hz)
+{
+  if (s_generatorSource == GENERATOR_SOURCE_PWM_DITHER) setPwmFreq(hz);
+  else dds::setFrequency(static_cast<double>(hz));
+}
+
 } // namespace
 
 bool isFrequencyGenerator()
@@ -89,6 +120,7 @@ bool isFrequencyGenerator()
 
 void begin(float centerVoltage, float kp, float ki, float kd)
 {
+  invalidateTrackingMemory();
   s_centerVoltage = centerVoltage;
   setGains(kp, ki);
   setKd(kd);
@@ -168,6 +200,7 @@ TrackingDirection getTrackingDirection()
 
 void setTrackingDirection(TrackingDirection dir)
 {
+  if (dir != s_trackingDirection) invalidateTrackingMemory();
   s_trackingDirection = dir;
 }
 
@@ -179,9 +212,9 @@ float getDdsCenterFreq()
 void setDdsCenterFreq(float freqHz)
 {
   if (dma_sqw::isSupportedFrequency(freqHz)) {
+    invalidateTrackingMemory();
     s_ddsCenterFreq = freqHz;
     s_outputFreq = s_ddsCenterFreq;
-    s_haveLockedCenter = false;
     s_haveLastError = false;
     if (s_generatorSource == GENERATOR_SOURCE_PWM_DITHER) {
       setPwmFreq(s_outputFreq);
@@ -204,6 +237,7 @@ float getDdsMaxFreq()
 void setDdsFreqLimits(float minHz, float maxHz)
 {
   if (dma_sqw::isSupportedFrequency(minHz) && maxHz > minHz && dma_sqw::isSupportedFrequency(maxHz)) {
+    if (minHz != s_ddsMinFreq || maxHz != s_ddsMaxFreq) invalidateTrackingMemory();
     s_ddsMinFreq = minHz;
     s_ddsMaxFreq = maxHz;
     if (s_outputFreq < s_ddsMinFreq) s_outputFreq = s_ddsMinFreq;
@@ -241,7 +275,9 @@ float lastFrequency()
 
 void setTargetPhase(float targetNs)
 {
-  if (std::isfinite(targetNs)) s_targetPhaseNs = targetNs;
+  if (!std::isfinite(targetNs) || targetNs == s_targetPhaseNs) return;
+  invalidateTrackingMemory();
+  s_targetPhaseNs = targetNs;
 }
 
 void setCenterVoltage(float centerV)
@@ -325,6 +361,7 @@ bool isEnabled()
 
 void reset()
 {
+  invalidateTrackingMemory();
   s_manualMode = false;
   s_outputVoltage = s_centerVoltage;
   s_outputFreq = s_ddsCenterFreq;
@@ -367,6 +404,63 @@ void restartAtFrequency(float startingFreq)
     dds::enableOutput(true);
     dds::setFrequency((double)s_outputFreq);
   }
+}
+
+void invalidateTrackingMemory()
+{
+  clearTrackingHistory();
+  s_haveResumeTracking = false;
+  clearLockedCenter();
+}
+
+void recordFrequencyTracking(uint32_t nowMs)
+{
+  if (!s_enabled || s_manualMode || output_interlock::isShutdown() ||
+      !isFrequencyGenerator() || s_signalLossBehavior != SIGNAL_LOSS_FREEZE) return;
+  const FrequencyCheckpoint point{nowMs, lastFrequency(), s_outputFreq};
+  if (!validCheckpoint(point)) return;
+  s_trackingHistory[s_trackingHistoryHead] = point;
+  s_trackingHistoryHead = (s_trackingHistoryHead + 1U) % kTrackingHistorySize;
+  if (s_trackingHistoryCount < kTrackingHistorySize) ++s_trackingHistoryCount;
+}
+
+bool parkFrequencyTracking()
+{
+  if (!isFrequencyGenerator() || s_manualMode || output_interlock::isShutdown() ||
+      s_signalLossBehavior != SIGNAL_LOSS_FREEZE || s_freezeTimedOut) return false;
+
+  // At signal loss, ignore the tail relative to the last trusted update, not
+  // to the delayed signal-loss detection. A short/noisy pulse cannot replace
+  // the checkpoint with its final sample.
+  const unsigned newest = (s_trackingHistoryHead + kTrackingHistorySize - 1U) % kTrackingHistorySize;
+  for (unsigned age = 1; age < s_trackingHistoryCount; ++age) {
+    const unsigned idx = (newest + kTrackingHistorySize - age) % kTrackingHistorySize;
+    const auto &point = s_trackingHistory[idx];
+    if (s_trackingHistory[newest].ms - point.ms >= kTrackingTailGuardMs) {
+      s_resumeTracking = point;
+      s_haveResumeTracking = true;
+      break;
+    }
+  }
+  clearTrackingHistory();
+  if (!s_haveResumeTracking || !validCheckpoint(s_resumeTracking)) return false;
+  applyTrackingFrequency(s_resumeTracking.outputHz);
+  return true;
+}
+
+bool resumeFrequencyTracking()
+{
+  if (!isFrequencyGenerator() || s_manualMode || output_interlock::isShutdown() ||
+      s_signalLossBehavior != SIGNAL_LOSS_FREEZE || s_freezeTimedOut ||
+      !s_haveResumeTracking || !validCheckpoint(s_resumeTracking)) return false;
+
+  // The commanded frequency already contains P; do not use it as the
+  // integrator seed, or P would accumulate again on every pulse.
+  s_outputFreq = s_resumeTracking.integralHz;
+  s_haveLastError = false; // Do not differentiate across the gap.
+  applyTrackingFrequency(s_resumeTracking.outputHz);
+  enable(true);
+  return true;
 }
 
 float update(float phaseErrorNs, float dtSeconds)
@@ -546,7 +640,7 @@ void manualSet(float voltage)
 void manualSetFreq(float freqHz)
 {
   if (output_interlock::isShutdown() || !dma_sqw::isSupportedFrequency(freqHz)) return;
-  s_manualMode = true;
+  setManualMode(true);
   s_enabled = false;
   s_integral = 0.0f;
   setGeneratorSource(GENERATOR_SOURCE_PWM_DITHER);
@@ -576,7 +670,7 @@ float    getLockThresholdNs()       { return s_lockThresholdNs; }
 void     setLockThresholdNs(float v){ if (v > 0.0f) s_lockThresholdNs = v; }
 
 bool     getManualMode()            { return s_manualMode; }
-void     setManualMode(bool v)      { s_manualMode = v; }
+void     setManualMode(bool v)      { if (v) invalidateTrackingMemory(); s_manualMode = v; }
 
 float    getLockedCenterV()         { return s_lockedCenterV; }
 bool     haveLockedCenter()         { return s_haveLockedCenter; }
@@ -595,7 +689,11 @@ uint32_t getStreamPeriodMs()        { return s_streamPeriodMs; }
 void     setStreamPeriodMs(uint32_t v){ if (v >= 1) s_streamPeriodMs = v; }
 
 SignalLossBehavior getSignalLossBehavior()                    { return s_signalLossBehavior; }
-void               setSignalLossBehavior(SignalLossBehavior b) { s_signalLossBehavior = b; }
+void               setSignalLossBehavior(SignalLossBehavior b)
+{
+  if (b != s_signalLossBehavior) invalidateTrackingMemory();
+  s_signalLossBehavior = b;
+}
 
 uint32_t getLockMemoryTimeoutMs()          { return s_lockMemoryTimeoutMs; }
 void     setLockMemoryTimeoutMs(uint32_t ms) { s_lockMemoryTimeoutMs = ms; }
